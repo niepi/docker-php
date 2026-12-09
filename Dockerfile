@@ -1,17 +1,56 @@
-FROM alpine:3.24
+# WIP: Alpine PHP 8.6 packages currently come from edge/testing.
+FROM alpine:edge AS freeunit-php86-builder
 
-ARG PHP_VERSION="8.5.13"
-ARG PHP_PACKAGE_BASENAME="php85"
-ARG PHP_FPM_BINARY_PATH="/usr/sbin/php-fpm85"
-ARG UNIT_VERSION="1.37.2"
-ARG APACHE2_VERSION="2.4.71"
+RUN echo "https://dl-cdn.alpinelinux.org/alpine/edge/testing" >> /etc/apk/repositories \
+    && apk update \
+    && apk add --no-cache alpine-sdk git php86-dev freeunit-dev sudo
+
+RUN adduser -h /workspace -s /bin/sh -S -D -u 501 -G dialout alpiner \
+    && addgroup alpiner abuild \
+    && echo "alpiner ALL = NOPASSWD: ALL" > /etc/sudoers.d/alpiner
+
+WORKDIR /workspace
+USER alpiner
+RUN abuild-keygen -n -a
+USER root
+RUN cp /workspace/.config/abuild/*.rsa.pub /etc/apk/keys/
+USER alpiner
+
+RUN git clone --depth=1 https://github.com/alpinelinux/aports.git
+# Alpine does not publish a FreeUnit module for PHP 8.6 yet; adapt its 8.5 package recipe.
+RUN cp -rf /workspace/aports/community/freeunit /workspace/aports/community/freeunit-php86
+COPY --chown=alpiner:alpiner files/build-freeunit-php86.sh /workspace/build-freeunit-php86.sh
+RUN /workspace/build-freeunit-php86.sh
+
+FROM alpine:edge AS php86-package-repository
+
+RUN echo "https://dl-cdn.alpinelinux.org/alpine/edge/testing" >> /etc/apk/repositories
+COPY --from=freeunit-php86-builder /workspace/packages/community /opt/custom-packages
+RUN apk add --no-cache abuild \
+    && abuild-keygen -a -n \
+    && rm -f /opt/custom-packages/*/APKINDEX.tar.gz \
+    && cd /opt/custom-packages/*/ \
+    && apk index -vU --allow-untrusted -o APKINDEX.tar.gz *.apk --no-warnings --rewrite-arch "$(abuild -A)" \
+    && abuild-sign -k ~/.config/abuild/*.rsa /opt/custom-packages/*/APKINDEX.tar.gz \
+    && cp ~/.config/abuild/*.rsa.pub /etc/apk/keys/ \
+    && apk del abuild \
+    && printf '%s\n' /opt/custom-packages > /tmp/custom-apk-repository \
+    && cat /etc/apk/repositories >> /tmp/custom-apk-repository \
+    && mv /tmp/custom-apk-repository /etc/apk/repositories \
+    && apk update
+
+FROM php86-package-repository AS php86-runtime
+
+ARG PHP_VERSION="8.6"
+ARG PHP_PACKAGE_BASENAME="php86"
+ARG PHP_FPM_BINARY_PATH="/usr/sbin/php-fpm86"
+ARG UNIT_VERSION="1.37.3"
 ENV PHP_VERSION=$PHP_VERSION
 ENV PHP_PACKAGE_BASENAME=$PHP_PACKAGE_BASENAME
 ENV PHP_FPM_BINARY_PATH=$PHP_FPM_BINARY_PATH
 ENV UNIT_VERSION=$UNIT_VERSION
-ENV APACHE2_VERSION=$APACHE2_VERSION
 
-RUN apk upgrade -U # 2024-12-08
+RUN apk upgrade -U # Use current Alpine edge packages for this WIP
 
 RUN apk add --no-cache \
     libc6-compat \
@@ -37,7 +76,7 @@ RUN apk add --no-cache \
 RUN set -eux; \
 	adduser -u 82 -D -S -G www-data www-data
 
-RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}~=${PHP_VERSION} ${PHP_PACKAGE_BASENAME}-embed~=${PHP_VERSION}
+RUN apk add --no-cache ${PHP_PACKAGE_BASENAME} ${PHP_PACKAGE_BASENAME}-embed
 
 ENV PHP_INI_DIR=/etc/${PHP_PACKAGE_BASENAME}/
 
@@ -53,7 +92,7 @@ RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-intl
 RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-ldap
 RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-mbstring
 RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-mysqli
-# NOTE: opcache is now built into php85 core, no separate package needed
+# NOTE: opcache is now built into php86 core, no separate package needed
 RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-openssl
 RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-pcntl
 RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-pdo_mysql
@@ -92,18 +131,21 @@ RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-pecl-grpc
 
 RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-pecl-pcov
 
-# We need this, since php85 is not the _default_php in https://git.alpinelinux.org/aports/tree/community/php85/APKBUILD
+# Expose the suffixed Alpine PHP commands under the legacy names used by this image.
 WORKDIR /usr/bin
-RUN    ln -sf php85 php \
-    && ln -sf peardev85 peardev \
-    && ln -sf pecl85 pecl \
-    && ln -sf phpize85 phpize \
-    && ln -sf php-config85 php-config \
-    && ln -sf phpdbg85 phpdbg \
-    && ln -sf lsphp85 lsphp \
-    && ln -sf php-cgi85 php-cgi \
-    && ln -sf phar.phar85 phar.phar \
-    && ln -sf phar85 phar
+RUN    ln -sf php86 php \
+    && ln -sf peardev86 peardev \
+    && ln -sf pecl86 pecl \
+    && ln -sf phpize86 phpize \
+    && ln -sf php-config86 php-config \
+    && ln -sf phpdbg86 phpdbg \
+    && ln -sf lsphp86 lsphp \
+    && ln -sf php-cgi86 php-cgi \
+    && ln -sf phar.phar86 phar.phar \
+    && ln -sf phar86 phar
+
+# Install runtime libraries used by the PHP 8.6 PECL modules.
+RUN apk add --no-cache rabbitmq-c imagemagick imagemagick-libs libgomp libmemcached-libs libevent libstdc++ lz4-libs zstd-libs
 
 # add php.ini containing environment variables
 COPY files/php.ini /etc/${PHP_PACKAGE_BASENAME}/php.ini
@@ -114,7 +156,7 @@ ENV COMPOSER_HOME=/composer
 RUN mkdir /composer && chown www-data:www-data /composer
 
 # install php-fpm
-RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-fpm~=${PHP_VERSION}
+RUN apk add --no-cache ${PHP_PACKAGE_BASENAME}-fpm
 # the alpine php fpm package, does not deliver php-fpm binary without suffix
 RUN ln -s $PHP_FPM_BINARY_PATH /usr/sbin/php-fpm
 # use user www-data
@@ -135,7 +177,7 @@ RUN sed -i -e 's/;decorate_workers_output = no/decorate_workers_output = no/g' /
 RUN echo "php_admin_flag[fastcgi.logging] = off" >> /etc/${PHP_PACKAGE_BASENAME}/php-fpm.d/www.conf
 
 # install nginx unit and the php module for nginx unit
-RUN apk add --no-cache unit~=$UNIT_VERSION unit-${PHP_PACKAGE_BASENAME}~=$UNIT_VERSION
+RUN apk add --no-cache freeunit~=$UNIT_VERSION freeunit-${PHP_PACKAGE_BASENAME}~=$UNIT_VERSION
 # add default nginx unit json file (listening on port 8080)
 COPY files/unit/unit-default.json /var/lib/unit/conf.json
 # create folder for socket (necessary since alpine 3.20)
@@ -144,7 +186,7 @@ RUN mkdir /run/unit/
 RUN chown www-data:www-data /run/unit/
 
 # install apache2 and the php module for apache2
-RUN apk add --no-cache apache2~=$APACHE2_VERSION ${PHP_PACKAGE_BASENAME}-apache2~=${PHP_VERSION}
+RUN apk add --no-cache apache2 ${PHP_PACKAGE_BASENAME}-apache2
 # add default apache2 config file
 COPY files/apache2/apache2-default.conf /etc/apache2/conf.d/00_apache2-default.conf
 # activate rewrite module
